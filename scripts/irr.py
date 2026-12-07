@@ -40,24 +40,37 @@ def load_config(path):
     return cfg
 
 
+def read_reply(stream):
+    status = stream.readline().strip()
+    if status in (b'C', b'D'):
+        return status, b''
+    if not status.startswith(b'A') or not status[1:].isdigit():
+        raise RuntimeError('Unexpected IRRd response')
+    # IRRd replies "A<bytes>" followed by exactly that many bytes of data.
+    size = int(status[1:])
+    if size > 16 * 1024 * 1024:
+        raise RuntimeError('IRRd response too large')
+    data = stream.read(size)
+    if len(data) != size or stream.readline().strip() != b'C':
+        raise RuntimeError('Incomplete IRRd response')
+    return status, data
+
+
 def direct_members(cfg, set_name):
     with socket.create_connection((cfg['irr_host'], cfg.get('irr_port', 43)), timeout=30) as sock:
         sock.sendall(('!!\n!i' + set_name + '\n').encode('ascii'))
         with sock.makefile('rb') as stream:
-            status = stream.readline().strip()
+            status, data = read_reply(stream)
             if status == b'D':
-                raise RuntimeError(f'AS-SET {set_name} missing from IRR')
+                # IRRd returns D both for a missing set and for an existing set
+                # without direct members; ask for the object to tell them apart.
+                sock.sendall(('!mas-set,' + set_name + '\n').encode('ascii'))
+                object_status, _ = read_reply(stream)
+                if object_status == b'D':
+                    raise RuntimeError(f'AS-SET {set_name} missing from IRR')
+                return []
             if status == b'C':
                 return []
-            if not status.startswith(b'A') or not status[1:].isdigit():
-                raise RuntimeError('Unexpected IRRd response')
-            # IRRd replies "A<bytes>" followed by exactly that many bytes of data.
-            size = int(status[1:])
-            if size > 16 * 1024 * 1024:
-                raise RuntimeError('IRRd response too large')
-            data = stream.read(size)
-            if len(data) != size or stream.readline().strip() != b'C':
-                raise RuntimeError('Incomplete IRRd response')
             return data.decode('ascii').upper().split()
 
 

@@ -107,6 +107,26 @@ class GenerationTests(unittest.TestCase):
             self.assertEqual(irr.direct_members(self.cfg, 'AS-CATHRIX-CUST'), ['AS-CHILD', 'AS112'])
         connection.sendall.assert_called_once_with(b'!!\n!iAS-CATHRIX-CUST\n')
 
+    def test_existing_but_empty_set_has_no_members(self):
+        data = b'as-set:         AS-MEEBO\ndescr:          Google\nsource:         RADB\n'
+        stream = io.BytesIO(b'D\nA' + str(len(data)).encode() + b'\n' + data + b'C\n')
+        connection = MagicMock()
+        connection.__enter__.return_value = connection
+        connection.makefile.return_value = stream
+        with patch.object(irr.socket, 'create_connection', return_value=connection):
+            self.assertEqual(irr.direct_members(self.cfg, 'AS-MEEBO'), [])
+        self.assertEqual([call.args[0] for call in connection.sendall.call_args_list],
+                         [b'!!\n!iAS-MEEBO\n', b'!mas-set,AS-MEEBO\n'])
+
+    def test_missing_set_raises(self):
+        stream = io.BytesIO(b'D\nD\n')
+        connection = MagicMock()
+        connection.__enter__.return_value = connection
+        connection.makefile.return_value = stream
+        with patch.object(irr.socket, 'create_connection', return_value=connection):
+            with self.assertRaises(RuntimeError):
+                irr.direct_members(self.cfg, 'AS-NOT-A-REAL-SET')
+
     def test_upload_replaces_members_and_preserves_metadata(self):
         current = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
                    '<asSet xmlns="http://www.arin.net/regrws/core/v1">'

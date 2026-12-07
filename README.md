@@ -1,14 +1,14 @@
 # IRR Config Generation
 
-Generates customer ASNs and BIRD prefix configuration from `AS-CATHRIX-CUST`, and synchronizes them to ARIN's `AS-CR`.
+Generates customer ASNs and BIRD prefix configuration from `AS-CATHRIX-CUST`, and synchronizes the result to ARIN.
 
 ## Algorithm
 
-1. Read the direct members of `AS-CATHRIX-CUST`.
-2. Keep direct ASNs and query the direct members of each immediate child AS-SET. Keep the child sets' ASNs, but do not query deeper AS-SETs; report those exclusions with their parent set. Deduplicate the collected customer ASNs.
-3. Read the own members of `AS-CATHRIX`, skip `AS-CR`, and merge them with the customer ASNs.
-4. Look up exact prefixes for the merged ASNs.
-5. Write `irr.conf` and `result.txt`, then publish the customer ASNs to `AS-CR`.
+1. Read `AS-CATHRIX-CUST` recursively. Follow nested AS-SETs, resolving each AS-SET at most once, and collect every ASN reached.
+2. Read the own members of `AS-CATHRIX-SELF`, skip `AS-CR`, and merge them with the customer ASNs.
+3. Look up exact prefixes for the merged ASNs.
+4. Write `irr.conf` and `result.txt`.
+5. Publish the merged ASNs to `AS-CATHRIX`, and the flattened customer ASNs to `AS-CR`.
 
 ## Parameters
 
@@ -16,9 +16,10 @@ Generates customer ASNs and BIRD prefix configuration from `AS-CATHRIX-CUST`, an
 
 | Parameter          | Description                                             |
 |--------------------|---------------------------------------------------------|
-| `full_set`         | Own AS-SET, default `AS-CATHRIX`                        |
+| `full_set`         | Generated full AS-SET, default `AS-CATHRIX`             |
+| `self_set`         | Own ASNs AS-SET, default `AS-CATHRIX-SELF`              |
 | `customer_set`     | Customer AS-SET, default `AS-CATHRIX-CUST`              |
-| `target_set`       | Target AS-SET, default `AS-CR`                          |
+| `target_set`       | Flattened customer AS-SET, default `AS-CR`              |
 | `irr_host`         | IRRd server, default `rr.ntt.net`                       |
 | `irr_port`         | IRRd port, default `43`                                 |
 
@@ -39,4 +40,4 @@ python3 -m unittest discover -s tests        # run tests
 ## Output
 
 - `irr.conf`: `ALL_ASNS`, `ALL_PREFIXES_V4`, `ALL_PREFIXES_V6`
-- `result.txt`: counts and rejected AS-SET members
+- `result.txt`: counts and deltas from the previous run

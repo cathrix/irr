@@ -22,71 +22,60 @@ class GenerationTests(unittest.TestCase):
     def setUp(self):
         self.cfg = irr.load_config(Path(__file__).resolve().parents[1] / 'config/irr.json')
 
-    def test_deeper_sets_are_excluded(self):
-        members = ['AS112', 'AS150289', 'AS-CHILD', 'AS150289:AS-CUST']
-        asns, excluded = irr.select_asns(members)
-        self.assertEqual(asns, {112, 150289})
-        self.assertEqual(excluded, ['AS-CHILD (maximum AS-SET expansion depth reached)',
-                                    'AS150289:AS-CUST (maximum AS-SET expansion depth reached)'])
-
-    def test_customer_set_expands_one_level(self):
+    def test_generate_merges_recursive_customers_with_own(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
 
             def bgpq(cfg, flags, objects):
-                self.assertEqual(objects, ['AS112', 'AS62748', 'AS150289'])
+                self.assertEqual(objects, ['AS112', 'AS62748', 'AS64500', 'AS150289'])
                 self.assertNotIn('-A', flags)
                 return [{'prefix': '192.0.2.0/24', 'exact': True}] if '-4' in flags else []
 
             stub = members_by_set({
                 self.cfg['customer_set']: ['AS112', 'AS-CHILD'],
                 'AS-CHILD': ['AS150289', 'AS-DEEPER'],
-                self.cfg['full_set']: ['AS62748', self.cfg['target_set']],
+                'AS-DEEPER': ['AS64500'],
+                self.cfg['self_set']: ['AS62748', self.cfg['target_set']],
             })
             with patch.object(irr, 'direct_members', side_effect=stub) as query, patch.object(irr, 'bgpq', side_effect=bgpq):
                 state = irr.generate(self.cfg, output)
-            self.assertEqual(state['customers'], {112, 150289})
+            self.assertEqual(state['customers'], {112, 64500, 150289})
+            self.assertEqual(state['own'], {62748})
             self.assertEqual([call.args[1] for call in query.call_args_list],
-                             [self.cfg['customer_set'], 'AS-CHILD', self.cfg['full_set']])
+                             [self.cfg['customer_set'], 'AS-CHILD', 'AS-DEEPER', self.cfg['self_set']])
 
             conf = (output / 'irr.conf').read_text()
-            self.assertIn('define ALL_ASNS = [\n  112,\n  62748,\n  150289\n];', conf)
+            self.assertIn('define ALL_ASNS = [\n  112,\n  62748,\n  64500,\n  150289\n];', conf)
             self.assertIn('define ALL_PREFIXES_V6 = [];', conf)
 
             report = (output / 'result.txt').read_text()
-            self.assertIn('ASNs: 3 (+0)', report)
+            self.assertIn('ASNs: 4 (+0)', report)
             self.assertIn('IPv4 Prefixes: 1 (+0)', report)
             self.assertIn('IPv6 Prefixes: 0 (+0)', report)
-            self.assertIn('Excluded AS-SET:\n  AS-DEEPER (maximum AS-SET expansion depth reached) [in AS-CHILD]', report)
             self.assertEqual(sorted(p.name for p in output.iterdir()), ['irr.conf', 'result.txt'])
 
-    def test_customer_sets_deduplicate_asns_and_stop_cycles(self):
+    def test_customer_sets_expand_recursively_and_parse_each_once(self):
         stub = members_by_set({
             self.cfg['customer_set']: ['AS112', 'AS-CHILD', 'AS-CHILD', 'AS150289:AS-CUST'],
-            'AS-CHILD': ['AS112', 'AS150289', self.cfg['customer_set']],
+            'AS-CHILD': ['AS112', 'AS150289', 'AS-GRANDCHILD', self.cfg['customer_set']],
+            'AS-GRANDCHILD': ['AS64500'],
             'AS150289:AS-CUST': ['AS150289', 'AS-CHILD'],
         })
         with patch.object(irr, 'direct_members', side_effect=stub) as query:
-            asns, excluded = irr.customer_asns(self.cfg)
-        self.assertEqual(asns, {112, 150289})
+            asns = irr.customer_asns(self.cfg)
+        self.assertEqual(asns, {112, 64500, 150289})
         self.assertEqual([call.args[1] for call in query.call_args_list],
-                         [self.cfg['customer_set'], 'AS-CHILD', 'AS150289:AS-CUST'])
-        self.assertEqual(excluded, [
-            'AS-CATHRIX-CUST (maximum AS-SET expansion depth reached) [in AS-CHILD]',
-            'AS-CHILD (maximum AS-SET expansion depth reached) [in AS150289:AS-CUST]',
-        ])
+                         [self.cfg['customer_set'], 'AS-CHILD', 'AS150289:AS-CUST', 'AS-GRANDCHILD'])
 
     def test_result_report_delta_and_round_trip(self):
         previous = {'asns': 320, 'v4': 1500, 'v6': 9231}
-        report = irr.result_report('2026-11-06T23:55:11Z', [1] * 324, [1] * 1421, [1] * 9000,
-                                   ['AS-BIG (323 ASNs, maximum 100)'], previous)
-        self.assertEqual(report.splitlines()[:6], [
+        report = irr.result_report('2026-11-06T23:55:11Z', [1] * 324, [1] * 1421, [1] * 9000, previous)
+        self.assertEqual(report.splitlines(), [
             'Generated at 2026-11-06T23:55:11Z', '',
             'ASNs: 324 (+4)',
             'IPv4 Prefixes: 1421 (-79)',
-            'IPv6 Prefixes: 9000 (-231)', '',
+            'IPv6 Prefixes: 9000 (-231)',
         ])
-        self.assertIn('Excluded AS-SET:\n  AS-BIG (323 ASNs, maximum 100)', report)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'result.txt'
             path.write_text(report)
@@ -125,17 +114,16 @@ class GenerationTests(unittest.TestCase):
                    '<orgHandle>CN-578</orgHandle>'
                    '<pocLinks><pocLinkRef description="Tech" function="T" handle="CNOC24-ARIN"/>'
                    '<pocLinkRef description="Admin" function="AD" handle="CNOC24-ARIN"/></pocLinks>'
-                   '<source>ARIN</source><name>AS-CR</name></asSet>')
+                   '<source>ARIN</source><name>AS-CATHRIX</name></asSet>')
         with patch.dict(irr.os.environ, {'ARIN_API_KEY': 'test'}), \
                 patch.object(irr, 'arin_request', side_effect=[current, 'ok']) as api:
-            irr.upload(self.cfg, {112}, {62748})
+            irr.upload(self.cfg, self.cfg['full_set'], {112, 62748})
         method, path, key, payload = api.call_args.args
-        self.assertEqual((method, path), ('PUT', 'as-set/AS-CR'))
+        self.assertEqual((method, path), ('PUT', 'as-set/AS-CATHRIX'))
         self.assertIn(b'Cathrix Network Inc.', payload)
         self.assertIn(b'CNOC24-ARIN', payload)
         self.assertIn(b'<member name="AS112"', payload)
-        self.assertNotIn(b'AS62748', payload)
-        self.assertNotIn(b'name="AS-CATHRIX"', payload)
+        self.assertIn(b'<member name="AS62748"', payload)
 
     def _run_sync(self, publish):
         def bgpq(cfg, flags, objects):
@@ -146,7 +134,8 @@ class GenerationTests(unittest.TestCase):
         stub = members_by_set({
             self.cfg['customer_set']: ['AS-CHILD'],
             'AS-CHILD': ['AS112', 'AS-DEEPER'],
-            self.cfg['full_set']: ['AS62748', self.cfg['target_set']],
+            'AS-DEEPER': ['AS64500'],
+            self.cfg['self_set']: ['AS62748'],
         })
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(irr, 'direct_members', side_effect=stub), \
@@ -155,12 +144,16 @@ class GenerationTests(unittest.TestCase):
             irr.sync(self.cfg, Path(directory), publish=publish)
         return up
 
-    def test_sync_publishes_same_asns_it_generated(self):
+    def test_sync_publishes_full_and_flattened_customer_sets(self):
         up = self._run_sync(publish=True)
-        up.assert_called_once()
-        _, customers, own = up.call_args.args
-        self.assertEqual(customers, {112})
-        self.assertEqual(own, {62748})
+        self.assertEqual(up.call_count, 2)
+        full, target = up.call_args_list
+        self.assertEqual(full.args[1], self.cfg['full_set'])
+        self.assertEqual(full.args[2], [112, 62748, 64500])
+        self.assertEqual(full.kwargs.get('forbidden', ()), ())
+        self.assertEqual(target.args[1], self.cfg['target_set'])
+        self.assertEqual(target.args[2], {112, 64500})
+        self.assertEqual(target.args[3], {62748})
 
     def test_sync_without_publish_skips_arin(self):
         self._run_sync(publish=False).assert_not_called()
@@ -187,7 +180,7 @@ class GenerationTests(unittest.TestCase):
         with patch.dict(irr.os.environ, {'ARIN_API_KEY': 'test'}), \
                 patch.object(irr, 'arin_request') as api:
             with self.assertRaises(ValueError) as caught:
-                irr.upload(self.cfg, {112, 62748}, {62748})
+                irr.upload(self.cfg, self.cfg['target_set'], {112, 62748}, {62748})
             api.assert_not_called()
         self.assertIn('AS62748', str(caught.exception))
 
@@ -195,7 +188,7 @@ class GenerationTests(unittest.TestCase):
         with patch.dict(irr.os.environ, {'ARIN_API_KEY': 'test'}), \
                 patch.object(irr, 'arin_request', side_effect=[None]) as api:
             with self.assertRaises(RuntimeError):
-                irr.upload(self.cfg, {112}, {62748})
+                irr.upload(self.cfg, self.cfg['target_set'], {112})
         self.assertEqual(api.call_count, 1)
 
     def test_arin_uses_xml_media_type(self):

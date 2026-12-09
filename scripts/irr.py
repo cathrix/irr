@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Generate IRR customer filters and optionally synchronize ARIN."""
 import argparse
 import datetime
 import ipaddress
@@ -8,7 +7,6 @@ import os
 from pathlib import Path
 import re
 import socket
-import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -36,7 +34,7 @@ def load_config(path):
     validate_set(cfg['full_set'])
     validate_set(cfg['self_set'])
     validate_set(cfg['customer_set'])
-    validate_set(cfg['target_set'])
+    validate_set(cfg['indirect_set'])
     return cfg
 
 
@@ -74,65 +72,39 @@ def direct_members(cfg, set_name):
             return data.decode('ascii').upper().split()
 
 
-def bgpq(cfg, flags, objects):
-    command = ['bgpq4', '-h', f"{cfg['irr_host']}:{cfg.get('irr_port', 43)}",
-               '-j', '-l', 'RESULT', *flags, *objects]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=180, check=True)
-    if result.stderr.strip():
-        raise RuntimeError('bgpq4 reported: ' + result.stderr.strip())
-    try:
-        values = json.loads(result.stdout)['RESULT']
-    except (json.JSONDecodeError, KeyError, TypeError) as exc:
-        raise RuntimeError(f'bgpq4 returned unexpected output for {objects}: {exc}') from None
-    if not isinstance(values, list):
-        raise ValueError('Invalid bgpq4 response')
-    return values
-
-
-def customer_asns(cfg):
-    asns, visited = set(), set()
-    pending = [cfg['customer_set']]
-    index = 0
-    while index < len(pending):
-        current = pending[index]
-        index += 1
-        if current in visited:
-            continue
-        visited.add(current)
-        for member in sorted(set(direct_members(cfg, current))):
+def input_asns(cfg):
+    asns = set()
+    for set_name in dict.fromkeys((cfg['customer_set'], cfg['indirect_set'], cfg['self_set'])):
+        for member in direct_members(cfg, set_name):
             match = ASN.fullmatch(member)
             if match:
-                asns.add(validate_asns([int(match[1])])[0])
-                continue
-            validate_set(member)
-            if member not in visited:
-                pending.append(member)
-    return asns
+                asns.add(int(match[1]))
+            else:
+                # Accept AS-SET references as input, but only use direct ASN members.
+                validate_set(member)
+    return sorted(validate_asns(asns))
 
 
-def own_asns(cfg):
-    asns = set()
-    for member in direct_members(cfg, cfg['self_set']):
-        match = ASN.fullmatch(member)
-        if match:
-            asns.add(validate_asns([int(match[1])])[0])
-        elif member == cfg['target_set']:
-            continue
-        else:
-            asns.update(validate_asns(bgpq(cfg, ['-t'], [member])))
-    return asns
+def origin_routes(cfg, asns):
+    if not asns:
+        return
+    with socket.create_connection((cfg['irr_host'], cfg.get('irr_port', 43)), timeout=30) as sock:
+        sock.sendall(b'!!\n')
+        with sock.makefile('rb') as stream:
+            # Pipeline bounded batches, preserving an ordered IPv4/IPv6 pair per ASN.
+            for start in range(0, len(asns), 64):
+                batch = asns[start:start + 64]
+                sock.sendall(''.join(f'!gAS{asn}\n!6AS{asn}\n' for asn in batch).encode('ascii'))
+                for asn in batch:
+                    _, v4 = read_reply(stream)
+                    _, v6 = read_reply(stream)
+                    yield asn, set(v4.split()), set(v6.split())
 
 
-def prefixes(cfg, asns, family):
-    networks = set()
-    asns = sorted(asns)
-    # Exact prefixes only; -A would emit prefix-length ranges.
-    for start in range(0, len(asns), 200):
-        for entry in bgpq(cfg, [f'-{family}'], ['AS' + str(n) for n in asns[start:start + 200]]):
-            net = ipaddress.ip_network(entry['prefix'], strict=True)
-            if net.version != family or entry.get('exact') is not True:
-                raise ValueError('Unexpected prefix or prefix range')
-            networks.add(net)
+def prefixes(values, family):
+    networks = {ipaddress.ip_network(value.decode('ascii'), strict=True) for value in values}
+    if any(net.version != family for net in networks):
+        raise ValueError('Unexpected prefix family')
     return sorted(networks, key=lambda n: (int(n.network_address), n.prefixlen))
 
 
@@ -149,19 +121,19 @@ def irr_conf(all_asns, v4, v6, generated_at):
             + bird_define('ALL_PREFIXES_V6', v6))
 
 
-def delta(current, previous):
-    if previous is None:
-        return '+0'
-    change = current - previous
-    return f'+{change}' if change >= 0 else str(change)
-
-
-def result_report(generated_at, all_asns, v4, v6, previous):
+def result_data(generated_at, counts, previous):
     previous = previous or {}
-    lines = [f'Generated at {generated_at}', '',
-             f'ASNs: {len(all_asns)} ({delta(len(all_asns), previous.get("asns"))})',
-             f'IPv4 Prefixes: {len(v4)} ({delta(len(v4), previous.get("v4"))})',
-             f'IPv6 Prefixes: {len(v6)} ({delta(len(v6), previous.get("v6"))})']
+    return {
+        'generated_at': generated_at,
+        'counts': counts,
+        'deltas': {key: count - previous.get(key, count) for key, count in counts.items()},
+    }
+
+
+def result_report(result):
+    lines = [f'Generated at {result["generated_at"]}', '']
+    for key, label in (('asns', 'ASNs'), ('v4', 'IPv4 Prefixes'), ('v6', 'IPv6 Prefixes')):
+        lines.append(f'{label}: {result["counts"][key]} ({result["deltas"][key]:+d})')
     return '\n'.join(lines) + '\n'
 
 
@@ -182,18 +154,22 @@ def previous_counts(path):
 def generate(cfg, output):
     output.mkdir(parents=True, exist_ok=True)
     previous = previous_counts(output / 'result.txt')
-    customers = customer_asns(cfg)
-    if not customers:
-        raise RuntimeError('No qualified customer ASNs; refusing to generate or publish an empty set')
-    own = own_asns(cfg)
-    all_asns = sorted(customers | own)
-    v4, v6 = prefixes(cfg, all_asns, 4), prefixes(cfg, all_asns, 6)
+    all_asns = input_asns(cfg)
+    if not all_asns:
+        raise RuntimeError('No direct ASNs in the input AS-SETs; refusing to generate or publish an empty set')
+    routes4, routes6 = set(), set()
+    for _, v4, v6 in origin_routes(cfg, all_asns):
+        routes4.update(v4)
+        routes6.update(v6)
+    v4, v6 = prefixes(routes4, 4), prefixes(routes6, 6)
     generated_at = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    counts = {'asns': len(all_asns), 'v4': len(v4), 'v6': len(v6)}
+    result = result_data(generated_at, counts, previous)
     (output / 'irr.conf').write_text(irr_conf(all_asns, v4, v6, generated_at))
-    (output / 'result.txt').write_text(
-        result_report(generated_at, all_asns, v4, v6, previous))
+    (output / 'result.txt').write_text(result_report(result))
+    (output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     print(f'Generated {len(all_asns)} ASNs, {len(v4)} IPv4 and {len(v6)} IPv6 prefixes')
-    return {'customers': customers, 'own': own, 'all': all_asns}
+    return all_asns
 
 
 def arin_error(exc):
@@ -279,15 +255,11 @@ def as_set_xml(name, org_handle, description, pocs, remarks, asns):
     return b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + body
 
 
-def upload(cfg, set_name, asns, forbidden=()):
+def upload(cfg, set_name, asns):
     asns = sorted(asns)
     if not asns:
         raise ValueError('Refusing empty ASN set')
     validate_asns(asns)
-    leaked = sorted(set(asns) & set(forbidden))
-    if leaked:
-        raise ValueError(f'Own ASNs must not be published to {set_name}: '
-                         + ', '.join(f'AS{n}' for n in leaked))
     key = os.environ.get('ARIN_API_KEY')
     if not key:
         raise ValueError('ARIN_API_KEY is required')
@@ -304,10 +276,9 @@ def upload(cfg, set_name, asns, forbidden=()):
 
 
 def sync(cfg, output, publish):
-    state = generate(cfg, output)
+    asns = generate(cfg, output)
     if publish:
-        upload(cfg, cfg['full_set'], state['all'])
-        upload(cfg, cfg['target_set'], state['customers'], state['own'])
+        upload(cfg, cfg['full_set'], asns)
     else:
         print('Skipping ARIN upload (not enabled for this run)')
 
@@ -318,7 +289,7 @@ def main():
     parser.add_argument('--config', default='config/irr.json')
     parser.add_argument('--output', type=Path, default=Path('generated'))
     parser.add_argument('--publish', action='store_true',
-                        help='also synchronize the full and customer AS-SETs with ARIN')
+                        help='also synchronize the full AS-SET with ARIN')
     args = parser.parse_args()
     cfg = load_config(args.config)
     if args.command == 'generate':

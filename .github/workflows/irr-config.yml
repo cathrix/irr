@@ -23,8 +23,6 @@ jobs:
           python-version: '3.12'
       - name: Run offline tests
         run: python -m unittest discover -s tests -v
-      - name: Install bgpq4
-        run: sudo apt-get update && sudo apt-get install -y bgpq4
       - name: Restore previous result for comparison
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -44,7 +42,7 @@ jobs:
           else
             python scripts/irr.py sync
           fi
-      - name: Publish irr.conf to prod branch
+      - name: Publish generation outputs to prod branch
         if: >-
           github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
@@ -59,7 +57,7 @@ jobs:
             echo "Created branch prod from ${GITHUB_SHA}"
           fi
           # Body goes through stdin: -f content=... exceeds the per-argument limit.
-          for file in irr.conf result.txt; do
+          for file in irr.conf result.txt result.json; do
             sha=$(gh api "${api}/contents/${file}?ref=prod" --jq .sha 2>/dev/null || true)
             python3 - "$file" "$sha" <<'PY' | gh api --method PUT "${api}/contents/${file}" --input -
           import base64, json, pathlib, sys

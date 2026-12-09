@@ -2,7 +2,7 @@
   "full_set": "AS-CATHRIX",
   "self_set": "AS-CATHRIX-SELF",
   "customer_set": "AS-CATHRIX-CUST",
-  "target_set": "AS-CR",
+  "indirect_set": "AS-CATHRIX-INDIRECT",
   "irr_host": "rr.ntt.net",
   "irr_port": 43
 }

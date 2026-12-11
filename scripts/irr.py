@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 
 ASN = re.compile(r"AS([0-9]+)$")
 SET = re.compile(r"(?:AS[0-9]+:|AS-[A-Z0-9_-]+:)*AS-[A-Z0-9_-]+$")
+RIR_SOURCES = 'ARIN,RIPE,APNIC,AFRINIC,LACNIC'
 
 
 def validate_set(value):
@@ -54,10 +55,17 @@ def read_reply(stream):
     return status, data
 
 
+def select_rir_sources(sock, stream):
+    sock.sendall(f'!!\n!s{RIR_SOURCES}\n'.encode('ascii'))
+    if stream.readline().strip() != b'C':
+        raise RuntimeError(f'IRRd did not accept the required sources: {RIR_SOURCES}')
+
+
 def direct_members(cfg, set_name):
     with socket.create_connection((cfg['irr_host'], cfg.get('irr_port', 43)), timeout=30) as sock:
-        sock.sendall(('!!\n!i' + set_name + '\n').encode('ascii'))
         with sock.makefile('rb') as stream:
+            select_rir_sources(sock, stream)
+            sock.sendall(f'!i{set_name}\n'.encode('ascii'))
             status, data = read_reply(stream)
             if status == b'D':
                 # IRRd returns D both for a missing set and for an existing set
@@ -89,8 +97,8 @@ def origin_routes(cfg, asns):
     if not asns:
         return
     with socket.create_connection((cfg['irr_host'], cfg.get('irr_port', 43)), timeout=30) as sock:
-        sock.sendall(b'!!\n')
         with sock.makefile('rb') as stream:
+            select_rir_sources(sock, stream)
             # Pipeline bounded batches, preserving an ordered IPv4/IPv6 pair per ASN.
             for start in range(0, len(asns), 64):
                 batch = asns[start:start + 64]

@@ -62,7 +62,7 @@ class GenerationTests(unittest.TestCase):
         connection = MagicMock()
         connection.__enter__.return_value = connection
         connection.makefile.return_value = io.BytesIO(
-            frame(b'192.0.2.0/24 192.0.2.0/24\n') + b'D\n'
+            b'C\n' + frame(b'192.0.2.0/24 192.0.2.0/24\n') + b'D\n'
             + b'C\n' + frame(b'2001:db8::/32\n'))
         with patch.object(irr.socket, 'create_connection', return_value=connection):
             self.assertEqual(list(irr.origin_routes(self.cfg, [112, 64500])), [
@@ -70,7 +70,7 @@ class GenerationTests(unittest.TestCase):
                 (64500, set(), {b'2001:db8::/32'}),
             ])
         self.assertEqual([call.args[0] for call in connection.sendall.call_args_list],
-                         [b'!!\n', b'!gAS112\n!6AS112\n!gAS64500\n!6AS64500\n'])
+                         [b'!!\n!sARIN,RIPE,APNIC,AFRINIC,LACNIC\n', b'!gAS112\n!6AS112\n!gAS64500\n!6AS64500\n'])
 
     def test_result_report_delta_and_round_trip(self):
         previous = {'asns': 320, 'v4': 1500, 'v6': 9231}
@@ -108,27 +108,38 @@ class GenerationTests(unittest.TestCase):
 
     def test_irrd_byte_framing(self):
         data = b'AS-CHILD AS112\n'
-        stream = io.BytesIO(b'A' + str(len(data)).encode() + b'\n' + data + b'C\n')
+        stream = io.BytesIO(b'C\nA' + str(len(data)).encode() + b'\n' + data + b'C\n')
         connection = MagicMock()
         connection.__enter__.return_value = connection
         connection.makefile.return_value = stream
         with patch.object(irr.socket, 'create_connection', return_value=connection):
             self.assertEqual(irr.direct_members(self.cfg, 'AS-CATHRIX-CUST'), ['AS-CHILD', 'AS112'])
-        connection.sendall.assert_called_once_with(b'!!\n!iAS-CATHRIX-CUST\n')
+        self.assertEqual([call.args[0] for call in connection.sendall.call_args_list],
+                         [b'!!\n!sARIN,RIPE,APNIC,AFRINIC,LACNIC\n', b'!iAS-CATHRIX-CUST\n'])
 
     def test_existing_but_empty_set_has_no_members(self):
-        data = b'as-set:         AS-MEEBO\ndescr:          Google\nsource:         RADB\n'
-        stream = io.BytesIO(b'D\nA' + str(len(data)).encode() + b'\n' + data + b'C\n')
+        data = b'as-set:         AS-EMPTY\nsource:         ARIN\n'
+        stream = io.BytesIO(b'C\nD\nA' + str(len(data)).encode() + b'\n' + data + b'C\n')
         connection = MagicMock()
         connection.__enter__.return_value = connection
         connection.makefile.return_value = stream
         with patch.object(irr.socket, 'create_connection', return_value=connection):
-            self.assertEqual(irr.direct_members(self.cfg, 'AS-MEEBO'), [])
+            self.assertEqual(irr.direct_members(self.cfg, 'AS-EMPTY'), [])
         self.assertEqual([call.args[0] for call in connection.sendall.call_args_list],
-                         [b'!!\n!iAS-MEEBO\n', b'!mas-set,AS-MEEBO\n'])
+                         [b'!!\n!sARIN,RIPE,APNIC,AFRINIC,LACNIC\n',
+                          b'!iAS-EMPTY\n', b'!mas-set,AS-EMPTY\n'])
+
+    def test_source_rejection_stops_lookup(self):
+        connection = MagicMock()
+        connection.__enter__.return_value = connection
+        connection.makefile.return_value = io.BytesIO(b'F Unknown source\n')
+        with patch.object(irr.socket, 'create_connection', return_value=connection):
+            with self.assertRaisesRegex(RuntimeError, 'did not accept the required sources'):
+                irr.direct_members(self.cfg, self.cfg['customer_set'])
+        connection.sendall.assert_called_once_with(b'!!\n!sARIN,RIPE,APNIC,AFRINIC,LACNIC\n')
 
     def test_missing_set_raises(self):
-        stream = io.BytesIO(b'D\nD\n')
+        stream = io.BytesIO(b'C\nD\nD\n')
         connection = MagicMock()
         connection.__enter__.return_value = connection
         connection.makefile.return_value = stream

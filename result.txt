@@ -1,5 +1,5 @@
-Generated at 2026-12-11T16:16:53Z
+Generated at 2026-12-12T11:59:41Z
 
-ASNs: 36 (+0)
-IPv4 Prefixes: 45 (-51)
-IPv6 Prefixes: 2247 (-43)
+ASNs: 39 (+3)
+IPv4 Prefixes: 45 (+0)
+IPv6 Prefixes: 2257 (+10)
